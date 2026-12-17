@@ -1,0 +1,34 @@
+services:
+  webprint:
+    build:
+      context: .
+      args:
+        # Needed for the Cancel button: a user that also exists on the host with
+        # the same name and number (run `id` on the host). Put WEBPRINT_USER and
+        # WEBPRINT_UID in .env next to PRINT_PASSWORD. Printing works without it.
+        APP_USER: ${WEBPRINT_USER:-appuser}
+        APP_UID: ${WEBPRINT_UID:-1000}
+    container_name: webprint
+    restart: unless-stopped
+    stop_grace_period: 3m          # lets a print job that is mid-conversion finish on restart
+    ports:
+      #- "127.0.0.1:40523:40523"   # localhost only; cloudflared reaches it, the LAN doesn't
+      - "40523:40523"
+    environment:
+      # Who may print, as Name:password,Name:password (set PRINT_USERS in .env).
+      # Each password must be different, and can't contain a comma; names are
+      # letters, digits, dots, dashes or underscores. The queue shows these names.
+      - PRINT_USERS=${PRINT_USERS:-}
+      # Used only when PRINT_USERS is empty: one shared password, no names.
+      - PRINT_PASSWORD=${PRINT_PASSWORD:-}
+      - MAX_UPLOAD_MB=50
+      - MAX_SHEETS=100             # most sheets of paper one job may use; 0 = no limit
+      # Whose CF-Connecting-IP header is believed when counting wrong passwords.
+      # The default covers cloudflared on this host; change it if it runs elsewhere.
+      #- TRUSTED_PROXIES=127.0.0.0/8,::1/128,172.16.0.0/12
+    volumes:
+      - /run/cups/cups.sock:/run/cups/cups.sock   # use the host's CUPS
+      - webprint-data:/data                       # print history, and the audit log: docker exec webprint cat /data/audit.log
+
+volumes:
+  webprint-data:

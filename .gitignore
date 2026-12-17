@@ -1,0 +1,9 @@
+# passwords live here: never commit it
+.env
+
+# built programs
+/webprint
+/webprint-helper
+dist/
+
+*.log
