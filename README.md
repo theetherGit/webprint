@@ -204,7 +204,23 @@ to run with `sudo`.
 | Install a particular release | put `WEBPRINT_VERSION=v1.2.0` before `bash` |
 | Install somewhere else | put `WEBPRINT_INSTALL_DIR=/some/folder` before `bash` |
 
-On Windows, download `webprint-helper-windows-amd64.exe` from the releases page, put it
+On Windows, open PowerShell as your normal user and run:
+
+```
+irm https://raw.githubusercontent.com/theetherGit/webprint/main/install.ps1 | iex
+```
+
+It does the same as the script above, and puts the helper in
+`%LOCALAPPDATA%\Programs\webprint-helper`. The password shows as you type it. Run the
+line again to update. With the server address filled in, or to remove the helper:
+
+```
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/theetherGit/webprint/main/install.ps1))) -Server https://print.example.com
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/theetherGit/webprint/main/install.ps1))) -Uninstall
+```
+
+`install.ps1` has not been run on Windows yet, so try it on one computer first. Without
+it, download `webprint-helper-windows-amd64.exe` from the releases page, put it
 somewhere it can stay, and run it with `setup` in a terminal.
 
 To build it yourself instead (needs Go 1.22 or newer): `go build -o webprint-helper ./helper`,
@@ -215,8 +231,8 @@ move it somewhere permanent, and run `webprint-helper setup`.
 The install line downloads from this project's GitHub releases, so the project has to
 be public and have at least one release.
 
-1. Once, replace `theetherGit/webprint` with the project's GitHub name in `install.sh` and in
-   this file.
+1. Once, replace `theetherGit/webprint` with the project's GitHub name in `install.sh`,
+   `install.ps1` and this file.
 2. Tag a version and push the tag:
 
    ```
@@ -332,5 +348,6 @@ The `docker inspect` command under "Health" prints the reason.
 | `main_test.go` | Tests |
 | `helper/` | The desktop helper: a local printer that passes jobs to the server |
 | `install.sh` | One-line installer for the helper on macOS and Linux |
+| `install.ps1` | One-line installer for the helper on Windows |
 | `scripts/build-helper.sh`, `.github/workflows/release.yml` | Build the helper for every system and publish it as a release |
 | `Dockerfile`, `docker-compose.yml` | The image and how to run it |

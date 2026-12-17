@@ -114,7 +114,7 @@ main() {
   case "$(uname -s)" in
     Darwin) os=macos ;;
     Linux) os=linux ;;
-    *) fail "this installer is for macOS and Linux. On Windows, download webprint-helper-windows-amd64.exe from the project's releases page and run it with \"setup\"." ;;
+    *) fail "this installer is for macOS and Linux. On Windows, use install.ps1 (see the README)." ;;
   esac
   case "$(uname -m)" in
     arm64 | aarch64) arch=arm64 ;;
