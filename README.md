@@ -180,14 +180,14 @@ web page.
 On macOS or Linux, one line installs it and starts setup:
 
 ```
-curl -fsSL https://raw.githubusercontent.com/OWNER/REPO/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/theetherGit/webprint/main/install.sh | bash
 ```
 
 Setup then asks for the server address and your print password. To hand someone a line
 with the address already filled in, so they are only asked for their password:
 
 ```
-curl -fsSL https://raw.githubusercontent.com/OWNER/REPO/main/install.sh | bash -s -- https://print.example.com
+curl -fsSL https://raw.githubusercontent.com/theetherGit/webprint/main/install.sh | bash -s -- https://print.example.com
 ```
 
 The script downloads the helper for that computer from the newest release, checks it
@@ -215,7 +215,7 @@ move it somewhere permanent, and run `webprint-helper setup`.
 The install line downloads from this project's GitHub releases, so the project has to
 be public and have at least one release.
 
-1. Once, replace `OWNER/REPO` with the project's GitHub name in `install.sh` and in
+1. Once, replace `theetherGit/webprint` with the project's GitHub name in `install.sh` and in
    this file.
 2. Tag a version and push the tag:
 
