@@ -2,7 +2,7 @@
 # Installs the Webprint desktop helper on macOS or Linux, so the print server
 # shows up as a normal printer in every app.
 #
-#   curl -fsSL https://raw.githubusercontent.com/OWNER/REPO/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/theetherGit/webprint/main/install.sh | bash
 #
 # With the server address filled in, so setup only asks for the password:
 #   curl -fsSL .../install.sh | bash -s -- https://print.example.com
@@ -26,7 +26,7 @@
 # Written for bash 3.2 and newer (what macOS ships).
 set -euo pipefail
 
-REPO="${WEBPRINT_REPO:-OWNER/REPO}"
+REPO="${WEBPRINT_REPO:-theetherGit/webprint}"
 VERSION="${WEBPRINT_VERSION:-latest}"
 INSTALL_DIR="${WEBPRINT_INSTALL_DIR:-$HOME/.local/bin}"
 BASE="${WEBPRINT_DOWNLOAD_BASE:-}"
@@ -130,9 +130,6 @@ main() {
   # 2. where to download from
   local from="$BASE"
   if [ -z "$from" ]; then
-    if [ "$REPO" = "OWNER/REPO" ]; then
-      fail "install.sh has not been told which GitHub project to download from. Set REPO near the top of the script, or WEBPRINT_REPO=owner/name."
-    fi
     if [ "$VERSION" = latest ]; then
       from="https://github.com/$REPO/releases/latest/download"
     else
