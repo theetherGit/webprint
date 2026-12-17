@@ -35,13 +35,16 @@ it hands jobs to CUPS on the machine it runs on, so any printer CUPS can print t
 
    ```
    PRINT_USERS=Asha:first-password,Ravi:second-password
-   WEBPRINT_USER=asha
-   WEBPRINT_UID=1000
+   WEBPRINT_BIND=0.0.0.0
    ```
 
-   `PRINT_USERS` is explained in the next section. `WEBPRINT_USER` and `WEBPRINT_UID`
-   are the name and number of a user on the host; run `id` on the host to see yours.
-   They are needed only for the Cancel button (see "Cancel does not work" below).
+   `PRINT_USERS` is explained in the next section. `WEBPRINT_BIND=0.0.0.0` lets other
+   machines on your network open the page over plain http. Leave it out if you will only
+   reach it through a tunnel or proxy on this machine (see "Reaching it from another
+   network"): then nobody on the network can read the passwords on their way.
+
+   For the Cancel button, also set `WEBPRINT_USER` and `WEBPRINT_UID` (see "Cancel does
+   not work" below).
 
 3. Build and start:
 
@@ -63,7 +66,8 @@ you like.
 - A password cannot contain a comma and can be at most 256 characters.
 - A name is 1 to 24 letters, digits, dots, dashes or underscores. It is what other
   people see in the queue.
-- The server refuses to start if two names or two passwords are the same.
+- The server refuses to start if two names or two passwords are the same, or if an
+  entry is not `Name:password`.
 
 To add, remove or change someone, edit `.env` and run `docker compose up -d`.
 Changing a person's password signs them out everywhere.
@@ -87,6 +91,7 @@ file names only on your own jobs.
 settings, printer, time and how each ended. The last 100 are shown.
 
 **Signing in.** "Keep me signed in on this device" lasts 30 days; without it, 12 hours.
+Signing out ends the session on the server too.
 
 ## Settings
 
@@ -98,12 +103,14 @@ file reads them from there.
 | `PRINT_USERS` | none | Who may print, as `Name:password,Name:password` |
 | `PRINT_PASSWORD` | none | One shared password, used only if `PRINT_USERS` is empty |
 | `MAX_UPLOAD_MB` | 50 | Largest file accepted |
-| `MAX_SHEETS` | 100 | Most sheets of paper one job may use; 0 means no limit |
+| `MAX_SHEETS` | 100 | Most sheets of paper one job may use; 0 means no limit. With a limit, a file whose pages can't be counted is refused |
 | `CONVERT_TIMEOUT_S` | 120 | How long a Word file may take to convert |
 | `LISTEN_ADDR` | `0.0.0.0:40523` | Address and port the server listens on |
-| `TRUSTED_PROXIES` | `127.0.0.0/8,::1/128,172.16.0.0/12` | Networks whose forwarded client address is believed |
+| `WEBPRINT_BIND` | `127.0.0.1` | In `.env`, for Docker: the host address the port is opened on. `0.0.0.0` opens it to the network |
+| `TRUSTED_PROXIES` | `127.0.0.0/8,::1/128`; in Docker also `172.16.0.0/12` | Networks whose `X-Forwarded-For` header is believed |
 | `AUDIT_LOG` | `/data/audit.log` in Docker | File the audit log is appended to |
 | `HISTORY_FILE` | `/data/history.json` in Docker | File the print history is kept in |
+| `SESSION_FILE` | `/data/sessions.json` in Docker | File the sign-ins are kept in; without it a restart signs everyone out |
 | `CUPS_SERVER` | the CUPS socket | Another CUPS to use: a socket path, host or host:port |
 
 ## Reaching it from another network
@@ -112,13 +119,18 @@ The server speaks plain HTTP on port 40523. To use it from outside the local net
 put it behind something that adds HTTPS, such as a Cloudflare Tunnel pointed at
 `http://localhost:40523`.
 
-- If the tunnel runs on the same host, you can make the port local-only: in
-  `docker-compose.yml`, use the `127.0.0.1:40523:40523` line instead of `40523:40523`.
-- Wrong passwords are counted per visitor. Behind a proxy the visitor's address comes
-  from a header, which is believed only when the proxy's own address is inside
-  `TRUSTED_PROXIES`. If the proxy runs on another machine, add its address there.
-  Otherwise every visitor looks like the proxy, and one person's wrong passwords lock
-  everyone out.
+- If the tunnel or proxy runs on the same host, leave `WEBPRINT_BIND` unset so the port
+  is open to that host only. If it runs on another machine, set `WEBPRINT_BIND=0.0.0.0`.
+- Wrong passwords are counted per visitor. Behind a proxy the visitor's address is the
+  last one in the `X-Forwarded-For` header that is not a proxy of yours. The header is
+  believed only when the proxy's own address is inside `TRUSTED_PROXIES`. If the proxy
+  runs on another machine, add its address there. Otherwise every visitor looks like the
+  proxy, and one person's wrong passwords lock everyone out.
+- The proxy must add the visitor's address to `X-Forwarded-For`. Cloudflare Tunnel and
+  Caddy do. For nginx: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`
+- Do not trust a network that visitors can connect from directly: they could then name
+  any address they like. With `WEBPRINT_BIND=0.0.0.0` and no proxy, set
+  `TRUSTED_PROXIES=127.0.0.1/32`.
 
 ## Health
 
@@ -144,14 +156,17 @@ Everything kept between restarts is in the `webprint-data` volume, mounted at `/
   sign-in, wrong password, lockout, print and cancel, with the time, client address,
   user and file name. At 5 MB it is moved to `audit.log.1` and a new one starts.
 - **Print history:** `/data/history.json`. The last 2,000 prints across all users.
+- **Sign-ins:** `/data/sessions.json`. It holds no passwords and nothing that can be used
+  to sign in.
 
-Both files contain file names. Anyone who can run commands on the host can read them.
+The first two contain file names. Anyone who can run commands on the host can read them.
 
-To wipe both, run `docker compose down -v` (this removes the container and the volume), then start it again.
+To wipe everything, run `docker compose down -v` (this removes the container and the volume), then start it again.
 
 ## Printing from a script
 
-Send the password with the file instead of signing in:
+Send the password with the file instead of signing in. The password has to come before
+the file:
 
 ```
 curl -F password=first-password -F printer=Brother_HL_L2321D \
@@ -199,8 +214,8 @@ to run with `sudo`.
 
 | To | Run |
 | --- | --- |
-| Update to the newest release, keeping your settings | the same install line again |
-| Remove the helper, its printers and its settings | the install line with `-s -- --uninstall` after `bash` |
+| Update to the newest release, keeping your settings | `webprint-helper update` |
+| Remove the helper, its printers and its settings | `webprint-helper remove` |
 | Install a particular release | put `WEBPRINT_VERSION=v1.2.0` before `bash` |
 | Install somewhere else | put `WEBPRINT_INSTALL_DIR=/some/folder` before `bash` |
 
@@ -211,19 +226,22 @@ irm https://raw.githubusercontent.com/theetherGit/webprint/main/install.ps1 | ie
 ```
 
 It does the same as the script above, and puts the helper in
-`%LOCALAPPDATA%\Programs\webprint-helper`. The password shows as you type it. Run the
-line again to update. With the server address filled in, or to remove the helper:
+`%LOCALAPPDATA%\Programs\webprint-helper`. The password shows as you type it. With the
+server address filled in:
 
 ```
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/theetherGit/webprint/main/install.ps1))) -Server https://print.example.com
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/theetherGit/webprint/main/install.ps1))) -Uninstall
 ```
+
+If `webprint-helper` is not found as a command, use its full path, which the installer
+prints. Version 1.0.0 has no `update` command and its `remove` leaves the program file
+behind: run the install line again once to get the newer version.
 
 `install.ps1` has not been run on Windows yet, so try it on one computer first. Without
 it, download `webprint-helper-windows-amd64.exe` from the releases page, put it
 somewhere it can stay, and run it with `setup` in a terminal.
 
-To build it yourself instead (needs Go 1.22 or newer): `go build -o webprint-helper ./helper`,
+To build it yourself instead (needs Go 1.26 or newer): `go build -o webprint-helper ./helper`,
 move it somewhere permanent, and run `webprint-helper setup`.
 
 ### Publishing a release
@@ -232,7 +250,7 @@ The install line downloads from this project's GitHub releases, so the project h
 be public and have at least one release.
 
 1. Once, replace `theetherGit/webprint` with the project's GitHub name in `install.sh`,
-   `install.ps1` and this file.
+   `install.ps1`, `helper/update.go` and this file.
 2. Tag a version and push the tag:
 
    ```
@@ -242,7 +260,9 @@ be public and have at least one release.
 
 The workflow in `.github/workflows/release.yml` then runs the tests, builds the helper
 for Linux, macOS and Windows with `scripts/build-helper.sh`, and publishes the files
-with their checksums. `.gitignore` keeps `.env`, which holds the passwords, out of the
+with their checksums. The checksums come from the same release, so they catch a damaged
+download, not a tampered release. To check that a file was built by this project's
+workflow: `gh attestation verify <file> --repo theetherGit/webprint`. `.gitignore` keeps `.env`, which holds the passwords, out of the
 project; check it was never committed before making the project public.
 
 ### Commands
@@ -252,7 +272,8 @@ project; check it was never committed before making the project public.
 | `webprint-helper setup` | Ask for the server and password, add the printers, start at login |
 | `webprint-helper status` | Show the server, who you are signed in as, and whether the helper is running |
 | `webprint-helper run` | Run the helper in this terminal (starting at login does this for you) |
-| `webprint-helper remove` | Remove the printers, stop starting at login, delete the saved settings |
+| `webprint-helper update` | Replace the program with the newest release and restart it, keeping the settings |
+| `webprint-helper remove` | Remove the printers, stop starting at login, delete the saved settings and the program itself |
 | `webprint-helper restart` | Start the background helper again, keeping its settings |
 | `webprint-helper version` | Show which release is installed |
 
@@ -288,8 +309,11 @@ readable only by your account. `helper.log` is the log when started at login.
   reach it.
 - It refuses anything that is not a print request from this computer's print system,
   which keeps web pages in a browser from printing through it.
-- Other accounts on the same computer can reach that port and would print as you. On a
-  shared computer, do not install it.
+- Other accounts on the same computer can reach that port. They would print as you, and
+  can see your name, the server's address and the titles of your recent jobs. On a shared
+  computer, do not install it.
+- Printers on the server whose names have anything but letters, digits, dots, dashes,
+  pluses or underscores are left out, because the names go into commands.
 - Use an `https://` server address away from your own network. With `http://` the
   password and documents travel unencrypted.
 - A wrong saved password is tried once and then not again until you run setup, so the
@@ -297,13 +321,13 @@ readable only by your account. `helper.log` is the log when started at login.
 
 ## Running without Docker
 
-Needs Go 1.22 or newer, and on the PATH: `lp`, `lpstat`, `lpoptions`, `cancel`
+Needs Go 1.26 or newer, and on the PATH: `lp`, `lpstat`, `lpoptions`, `cancel`
 (cups-client), `soffice` (LibreOffice, for Word files), `pdfinfo` and `pdftoppm`
-(poppler-utils, for the preview). Linux or macOS.
+(poppler-utils, to count pages and draw the preview). Linux or macOS.
 
 ```
 go build -ldflags="-s -w" -o webprint .
-PRINT_USERS=Asha:first-password HISTORY_FILE=./history.json ./webprint
+PRINT_USERS=Asha:first-password HISTORY_FILE=./history.json SESSION_FILE=./sessions.json ./webprint
 ```
 
 Run the tests with `go test ./...`.
@@ -318,12 +342,27 @@ was restarted after the container started, restart the container too:
 
 **Cancel does not work.**
 CUPS lets only a job's owner cancel it, and checks the owner by user name and number.
-Set `WEBPRINT_USER` and `WEBPRINT_UID` in `.env` to a user that exists on the host
-(`id` shows both), then rebuild with `docker compose up -d --build`.
+Make a user on the host just for this:
+
+```
+sudo useradd --no-create-home --shell /usr/sbin/nologin webprint
+id -u webprint
+```
+
+Put `WEBPRINT_USER=webprint` and `WEBPRINT_UID=<that number>` in `.env`, then rebuild with
+`docker compose up -d --build`. Do not use your own account: it is often in the `lpadmin`
+group, and the container could then change the host's printers.
+
+If the container ran as another user before, give it the stored files:
+`docker compose run --rm --user root webprint chown -R webprint /data`, then
+`docker compose restart`.
 
 **"Too many wrong passwords."**
 Five wrong passwords from one address within 10 minutes lock that address for 10
-minutes. If this hits people who typed nothing wrong, see `TRUSTED_PROXIES` above.
+minutes; a right password in between does not reset the count. 100 from everyone together
+turn away, for 10 minutes, anyone who has not signed in from their address since the
+server started. People already signed in are not affected. If this hits people who typed
+nothing wrong, see `TRUSTED_PROXIES` above.
 
 **A Word file fails or looks different in the preview.**
 It is converted by LibreOffice, which can lay out a document differently from Word,
@@ -346,6 +385,7 @@ The `docker inspect` command under "Health" prints the reason.
 | `page.html` | The whole page: markup, styles and script |
 | `assets/` | The IBM Plex Sans font files and their licence |
 | `main_test.go` | Tests |
+| `environ_linux.go`, `environ_other.go` | Keep the passwords from other programs on the machine |
 | `helper/` | The desktop helper: a local printer that passes jobs to the server |
 | `install.sh` | One-line installer for the helper on macOS and Linux |
 | `install.ps1` | One-line installer for the helper on Windows |

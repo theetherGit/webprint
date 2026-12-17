@@ -7,7 +7,8 @@
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/theetherGit/webprint/main/install.ps1))) -Server https://print.example.com
 #
 # To take it off again, the same line with -Uninstall instead of -Server.
-# Running it again later updates the helper and keeps its settings.
+# Once installed, "webprint-helper update" and "webprint-helper remove" do the
+# same as running this again and as -Uninstall.
 #
 # What it does: downloads the helper from the project's newest GitHub release,
 # checks it against the release's checksum list, puts it in
@@ -57,7 +58,7 @@ function Install-WebprintHelper([string]$Server, [switch]$Uninstall) {
     if (-not (Test-Path -LiteralPath $exe)) { Write-Host "Nothing to remove: $exe is not there."; return }
     Stop-Helper
     if ((Invoke-Helper 'remove') -ne 0) { Write-Host 'The helper reported a problem while removing its printers. Check Settings > Printers.' }
-    Remove-Item -LiteralPath $exe -Force
+    if (Test-Path -LiteralPath $exe) { Remove-Item -LiteralPath $exe -Force } # older versions leave it behind
     Write-Host "Removed $exe."
     return
   }

@@ -138,6 +138,7 @@ func autostart(on bool) error {
 			command(15*time.Second, "systemctl", "--user", "disable", "--now", unitName)
 			os.Remove(unit)
 			os.Remove(desktop)
+			command(15*time.Second, "systemctl", "--user", "daemon-reload")
 			stopDetached()
 			return nil
 		}
@@ -217,14 +218,18 @@ func startDetached(self string) error {
 	return cmd.Process.Release()
 }
 
-// stopDetached stops a helper that startDetached started.
+// stopDetached stops the background helper. The process number in the file may
+// be left from before a restart of the computer and belong to something else by
+// now, so it counts only if a helper answers and does not name another number.
 func stopDetached() {
 	data, err := os.ReadFile(pidPath())
 	if err != nil {
 		return
 	}
 	os.Remove(pidPath())
-	if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 1 {
+	cfg, _ := loadConfig()
+	running, answered := helperInfo(cfg.Port)
+	if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 1 && running && (answered == 0 || answered == pid) {
 		if p, err := os.FindProcess(pid); err == nil {
 			p.Kill()
 			time.Sleep(300 * time.Millisecond)

@@ -7,7 +7,8 @@
 //	webprint-helper run      run the helper (what starting at login does)
 //	webprint-helper status   show what is set up and whether it is working
 //	webprint-helper restart  start the helper again, for example after replacing the program
-//	webprint-helper remove   take the printer and the helper's settings away again
+//	webprint-helper update   replace the program with the newest release
+//	webprint-helper remove   take the printers, the settings and the program itself away again
 //
 // Standard library only. Build: go build -o webprint-helper ./helper
 package main
@@ -27,6 +28,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -100,6 +102,8 @@ func main() {
 		os.Exit(run(os.Args[2:]))
 	case "status":
 		os.Exit(status())
+	case "update":
+		os.Exit(update())
 	case "remove":
 		os.Exit(remove())
 	case "restart":
@@ -113,29 +117,25 @@ func main() {
   webprint-helper run      run the helper (starting at login does this for you)
   webprint-helper status   show what is set up and whether it is working
   webprint-helper restart  start the helper again, for example after replacing the program
-  webprint-helper remove   take the printer and the helper's settings away again
+  webprint-helper update   replace the program with the newest release, keeping your settings
+  webprint-helper remove   take the printers, the settings and the program itself away again
   webprint-helper version  show which version this is
 `)
 		os.Exit(2)
 	}
 }
 
-// listen opens the local printer's port on this computer only.
+// listen opens the local printer's port on this computer only. The printers
+// are added with 127.0.0.1 as their address, so having that one is a must: if
+// another account's program holds it, documents would go there instead.
 func listen(port int) ([]net.Listener, error) {
-	var list []net.Listener
-	var first error
-	for _, host := range []string{"127.0.0.1", "::1"} {
-		l, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
-		if err != nil {
-			if first == nil {
-				first = err
-			}
-			continue
-		}
-		list = append(list, l)
+	l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		return nil, err
 	}
-	if len(list) == 0 {
-		return nil, first
+	list := []net.Listener{l}
+	if l, err := net.Listen("tcp", net.JoinHostPort("::1", strconv.Itoa(port))); err == nil {
+		list = append(list, l)
 	}
 	return list, nil
 }
@@ -145,22 +145,15 @@ func (h *helper) routes() http.Handler {
 	mux.HandleFunc("POST /printers/{name}", h.serveIPP)
 	mux.HandleFunc("POST /printers/{name}/{job}", h.serveIPP)
 	mux.HandleFunc("POST /ipp/print", h.serveIPP)
-	// what "webprint-helper status" reads; nothing secret in it
+	// how the other commands tell that the helper is running, and as which
+	// process. Every account on this computer can read it.
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		if !loopbackHost(r.Host) || r.Header.Get("Origin") != "" {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		h.mu.Lock()
-		names := []string{}
-		for _, p := range h.printers {
-			names = append(names, p.Name)
-		}
-		out := map[string]any{"helper": "webprint", "server": h.cfg.Server, "user": h.cfg.User, "printers": names,
-			"server_reachable": h.offline == "", "password_refused": h.rejected != ""}
-		h.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(out)
+		json.NewEncoder(w).Encode(map[string]any{"helper": "webprint", "version": version, "pid": os.Getpid()})
 	})
 	return mux
 }
@@ -203,6 +196,12 @@ func run(args []string) int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
+	}
+	if *background { // however it was started, "restart" and "remove" can find it
+		os.WriteFile(pidPath(), []byte(strconv.Itoa(os.Getpid())), 0o600)
+	}
+	if self, err := program(); err == nil {
+		os.Remove(self + ".old") // what an update on Windows leaves behind
 	}
 	stop := h.serve(listeners)
 	log.Printf("webprint-helper: local printer on port %d of this computer only, passing jobs to %s", cfg.Port, cfg.Server)
@@ -391,17 +390,25 @@ func setup(args []string) int {
 }
 
 func helperAnswers(port int) bool {
+	ok, _ := helperInfo(port)
+	return ok
+}
+
+// helperInfo asks whether a helper is running on a port, and as which process
+// (0 if it is too old to say).
+func helperInfo(port int) (running bool, pid int) {
 	client := &http.Client{Timeout: 2 * time.Second}
 	resp, err := client.Get("http://127.0.0.1:" + strconv.Itoa(port) + "/")
 	if err != nil {
-		return false
+		return false, 0
 	}
 	defer resp.Body.Close()
 	var body struct {
 		Helper string `json:"helper"`
+		PID    int    `json:"pid"`
 	}
 	json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&body)
-	return body.Helper == "webprint"
+	return body.Helper == "webprint", body.PID
 }
 
 func waitForHelper(port int, limit time.Duration) bool {
@@ -467,6 +474,8 @@ func restart() int {
 	return 0
 }
 
+// remove takes everything the helper put on this computer away again, the
+// program itself last.
 func remove() int {
 	cfg, _ := loadConfig()
 	if cfg.Port == 0 {
@@ -475,6 +484,9 @@ func remove() int {
 	for _, name := range localPrinters(cfg.Port) {
 		if err := removePrinter(cfg.Port, name); err != nil {
 			fmt.Printf("Could not remove the printer %q: %v\n", name, err)
+			if runtime.GOOS != "windows" && safeName.MatchString(name) {
+				fmt.Println("  To remove it by hand: sudo lpadmin -x", name)
+			}
 		} else {
 			fmt.Printf("Removed the printer %q.\n", name)
 		}
@@ -487,5 +499,14 @@ func remove() int {
 		return 1
 	}
 	fmt.Println("The helper's settings, including the saved password, are deleted.")
+	self, err := program()
+	if err == nil {
+		err = deleteProgram(self)
+	}
+	if err != nil {
+		fmt.Println("Could not delete the program itself:", err)
+		return 1
+	}
+	fmt.Println("The program is deleted:", self)
 	return 0
 }

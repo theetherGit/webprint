@@ -160,6 +160,9 @@ func readIPP(r *bufio.Reader, limit int) (*ippMsg, error) {
 			return m, nil
 		}
 		if tag <= 0x0f {
+			if limit -= 32; limit < 0 { // about what a group takes up here
+				return nil, errors.New("IPP request too large")
+			}
 			m.groups = append(m.groups, ippGroup{tag: tag})
 			continue
 		}

@@ -10,11 +10,14 @@
 # To take it off again:
 #   curl -fsSL .../install.sh | bash -s -- --uninstall
 #
-# Running it again later updates the helper and keeps its settings.
+# Once installed, "webprint-helper update" and "webprint-helper remove" do the
+# same as running this again and as --uninstall.
 #
 # What it does: downloads the helper for this computer from the project's
 # newest GitHub release, checks it against the release's checksum list, puts
 # it in ~/.local/bin, and runs "webprint-helper setup". It does not use sudo.
+# The list comes from the same release, so it catches a damaged download, not a
+# tampered release; the README says how to check where a file was built.
 #
 # Settings (environment variables), all optional:
 #   WEBPRINT_VERSION        a release tag such as v1.2.0 (default: the newest)
@@ -38,7 +41,7 @@ fail() {
 }
 
 # fetch <address> <file>: download, failing on any error. From GitHub only
-# https is accepted, redirects included.
+# https is accepted; curl checks that for redirects too.
 fetch() {
   if command -v curl >/dev/null 2>&1; then
     if [ -n "$BASE" ]; then

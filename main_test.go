@@ -3,8 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -180,8 +180,8 @@ func TestCountSelected(t *testing.T) {
 
 func TestThrottle(t *testing.T) {
 	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	resetThrottle(t)
 	ip := "198.51.100.7"
-	defer noteSuccess(ip)
 	for i := 1; i < maxFails; i++ {
 		if noteFailure(ip, now) || lockedFor(ip, now) != 0 {
 			t.Fatalf("locked after only %d wrong passwords", i)
@@ -198,37 +198,187 @@ func TestThrottle(t *testing.T) {
 	}
 	// failures spread wider than the window never add up
 	other := "198.51.100.9"
-	defer noteSuccess(other)
 	for i := 0; i < 3*maxFails; i++ {
 		if noteFailure(other, now.Add(time.Duration(i)*(failWindow/2+time.Minute))) {
 			t.Fatal("slow failures should not lock")
 		}
 	}
-	// a right password clears the count
-	noteFailure("198.51.100.10", now)
-	noteSuccess("198.51.100.10")
-	if _, counted := fails["198.51.100.10"]; counted {
-		t.Error("success should forget earlier failures")
+	// giving a right password does not buy more guesses
+	for i := 1; i < maxFails; i++ {
+		noteFailure("198.51.100.10", now)
+	}
+	noteSuccess("198.51.100.10", now)
+	if !noteFailure("198.51.100.10", now) {
+		t.Error("a success in between must not reset the count")
+	}
+	// the addresses of one IPv6 /64 are one client
+	locked := false
+	for i := 1; i <= maxFails; i++ {
+		locked = noteFailure("2001:db8:1:2::"+strconv.Itoa(i), now)
+	}
+	if !locked || lockedFor("2001:db8:1:2:ffff::1", now) == 0 || lockedFor("2001:db8:1:3::1", now) != 0 {
+		t.Error("wrong passwords should be counted per IPv6 /64")
 	}
 }
 
+// Guesses spread over many addresses stop everyone but the clients that have
+// signed in before.
+func TestThrottleEveryone(t *testing.T) {
+	resetThrottle(t)
+	now := time.Now()
+	noteSuccess("192.0.2.50", now)
+	for i := 0; i < maxFailsAll; i++ {
+		noteFailure("198.51.100."+strconv.Itoa(i), now)
+	}
+	if lockedFor("203.0.113.1", now) == 0 {
+		t.Error("a new client should be turned away")
+	}
+	if lockedFor("192.0.2.50", now) != 0 {
+		t.Error("a client that signed in before should still be let in")
+	}
+	if lockedFor("203.0.113.1", now.Add(lockFor+time.Second)) != 0 {
+		t.Error("the lock should end")
+	}
+}
+
+func resetThrottle(t *testing.T) {
+	clear := func() {
+		failsMu.Lock()
+		fails, known, failsAll = map[string]*failRecord{}, map[string]time.Time{}, failRecord{}
+		failsMu.Unlock()
+	}
+	clear()
+	t.Cleanup(clear)
+}
+
 func TestClientIP(t *testing.T) {
-	req := func(remote, cf string) string {
+	old := trustedProxies
+	defer func() { trustedProxies = old }()
+	trustedProxies = parseNets("127.0.0.0/8,::1/128,10.0.0.0/8")
+	for _, c := range []struct{ remote, forwarded, want string }{
+		{"127.0.0.1:5000", "203.0.113.9", "203.0.113.9"},
+		{"127.0.0.1:5000", "1.2.3.4, 203.0.113.9", "203.0.113.9"},           // 1.2.3.4 is the visitor's own invention
+		{"127.0.0.1:5000", "1.2.3.4, 203.0.113.9, 10.0.0.2", "203.0.113.9"}, // through two proxies of ours
+		{"127.0.0.1:5000", "203.0.113.9, nonsense", "127.0.0.1"},
+		{"192.168.1.50:5000", "203.0.113.9", "192.168.1.50"}, // not a proxy of ours
+		{"127.0.0.1:5000", "", "127.0.0.1"},
+		{"[2001:db8::1]:5000", "203.0.113.9", "2001:db8::1"},
+	} {
 		r := httptest.NewRequest("POST", "/print", nil)
-		r.RemoteAddr = remote
-		if cf != "" {
-			r.Header.Set("CF-Connecting-IP", cf)
+		r.RemoteAddr = c.remote
+		r.Header.Set("CF-Connecting-IP", "6.6.6.6") // any visitor can send this
+		if c.forwarded != "" {
+			r.Header.Set("X-Forwarded-For", c.forwarded)
 		}
-		return clientIP(r)
+		if got := clientIP(r); got != c.want {
+			t.Errorf("from %s with %q: got %s, want %s", c.remote, c.forwarded, got, c.want)
+		}
 	}
-	if got := req("127.0.0.1:5000", "203.0.113.9"); got != "203.0.113.9" {
-		t.Errorf("header from a trusted proxy should be used, got %s", got)
+}
+
+// sendForm sends a multipart form to a handler; fields go before the file.
+func sendForm(h http.HandlerFunc, cookie, file string, fields ...string) *httptest.ResponseRecorder {
+	var b bytes.Buffer
+	mw := multipart.NewWriter(&b)
+	for i := 0; i+1 < len(fields); i += 2 {
+		mw.WriteField(fields[i], fields[i+1])
 	}
-	if got := req("192.168.1.50:5000", "203.0.113.9"); got != "192.168.1.50" {
-		t.Errorf("header from an untrusted peer must be ignored, got %s", got)
+	if file != "" {
+		part, _ := mw.CreateFormFile("file", "a.pdf")
+		part.Write([]byte(file))
 	}
-	if got := req("172.18.0.1:5000", ""); got != "172.18.0.1" {
-		t.Errorf("no header: the peer itself, got %s", got)
+	mw.Close()
+	r := httptest.NewRequest("POST", "/", &b)
+	r.Header.Set("Content-Type", mw.FormDataContentType())
+	if cookie != "" {
+		r.Header.Set("Cookie", sessionCookie+"="+cookie)
+	}
+	w := httptest.NewRecorder()
+	h(w, r)
+	return w
+}
+
+// Nothing of a file is stored for someone who has not signed in, and one user
+// cannot fill the disk or push out another user's files.
+func TestUploads(t *testing.T) {
+	resetThrottle(t)
+	oldAccounts, oldDir := accounts, workDir
+	defer func() { accounts, workDir = oldAccounts, oldDir }()
+	accounts = []account{{"Asha", "first-password"}, {"Ravi", "second-password"}}
+	workDir = t.TempDir()
+	stored := func() int { list, _ := os.ReadDir(workDir); return len(list) }
+
+	// a handler that reports what was on disk once receive had finished
+	try := func(w http.ResponseWriter, r *http.Request) {
+		if _, u, _, ok := receive(w, r); ok && u != nil {
+			keepUpload(u)
+			w.Header().Set("Token", u.token)
+		}
+	}
+	for name, w := range map[string]*httptest.ResponseRecorder{
+		"no password":    sendForm(try, "", "%PDF-1.4"),
+		"wrong password": sendForm(try, "", "%PDF-1.4", "password", "nope"),
+		"no file either": sendForm(try, "", ""),
+	} {
+		if w.Code != http.StatusUnauthorized || stored() != 0 {
+			t.Errorf("%s: HTTP %d, %d files stored; want 401 and none", name, w.Code, stored())
+		}
+	}
+	many := []string{"password", "first-password"}
+	for i := 0; i < maxFields+1; i++ {
+		many = append(many, "f"+strconv.Itoa(i), "x")
+	}
+	if w := sendForm(try, "", "", many...); w.Code != http.StatusBadRequest {
+		t.Errorf("too many fields: HTTP %d, want 400", w.Code)
+	}
+	if w := sendForm(try, "", "not a pdf", "password", "first-password"); w.Code != http.StatusBadRequest || stored() != 0 || len(onDisk) != 0 {
+		t.Errorf("a refused file should leave nothing: HTTP %d, %d stored, %v", w.Code, stored(), onDisk)
+	}
+
+	ravi := sendForm(try, "", "%PDF-1.4", "password", "second-password").Header().Get("Token")
+	asha := newSession(&accounts[0], time.Hour)
+	first := sendForm(try, asha, "%PDF-1.4").Header().Get("Token")
+	for i := 0; i < maxUserUploads; i++ {
+		sendForm(try, asha, "%PDF-1.4")
+	}
+	if findUpload(ravi, false) == nil {
+		t.Error("one user's uploads must not push out another's")
+	}
+	if findUpload(first, false) != nil || onDisk["Asha"] != maxUserUploads || stored() != maxUserUploads+1 {
+		t.Errorf("a user's oldest file should make room: %v, %d stored", onDisk, stored())
+	}
+	// files in use are not dropped; more are refused instead
+	for _, u := range uploads {
+		u.hold(1)
+	}
+	if w := sendForm(try, asha, "%PDF-1.4"); w.Code != http.StatusTooManyRequests {
+		t.Errorf("every file in use: HTTP %d, want 429", w.Code)
+	}
+	for _, u := range uploads {
+		u.hold(-1)
+	}
+	sweepUploads(true)
+	if stored() != 0 || len(onDisk) != 0 {
+		t.Errorf("after the sweep: %d stored, %v", stored(), onDisk)
+	}
+}
+
+func TestClampPages(t *testing.T) {
+	for _, c := range []struct {
+		pages string
+		total int
+		want  string
+	}{{"", 1, "1-1"}, {"", 6, "1-6"}, {"1-99999", 1, "1-1"}, {"2-4,9", 6, "2-4"}, {"1-3,5", 6, "1-3,5-5"}, {"9", 6, ""}} {
+		if got := clampPages(c.pages, c.total); got != c.want {
+			t.Errorf("clampPages(%q, %d) = %q, want %q", c.pages, c.total, got, c.want)
+		}
+	}
+}
+
+func TestChildEnv(t *testing.T) {
+	got := childEnv([]string{"PATH=/bin", "PRINT_USERS=Asha:pw", "PRINT_PASSWORD=pw", "CUPS_SERVER=x"})
+	if !reflect.DeepEqual(got, []string{"PATH=/bin", "CUPS_SERVER=x"}) {
+		t.Errorf("commands we run must not see the passwords: %v", got)
 	}
 }
 
@@ -283,36 +433,43 @@ func TestParseIPPJobs(t *testing.T) {
 }
 
 func TestSessions(t *testing.T) {
-	old := accounts
+	oldAccounts, oldPath, oldSessions := accounts, sessionPath, sessions
 	accounts = []account{{"Asha", "first-password"}, {"Ravi", "second-password"}}
-	defer func() { accounts = old }()
+	sessionPath, sessions = filepath.Join(t.TempDir(), "sessions.json"), map[string]session{}
+	defer func() { accounts, sessionPath, sessions = oldAccounts, oldPath, oldSessions }()
 	asha, ravi := &accounts[0], &accounts[1]
-	who := func(cookie string) *account {
+	request := func(cookie string) *http.Request {
 		r := httptest.NewRequest("POST", "/api/queue", nil)
 		if cookie != "" {
 			r.Header.Set("Cookie", sessionCookie+"="+cookie)
 		}
-		return sessionAccount(r)
+		return r
 	}
+	who := func(cookie string) *account { return sessionAccount(request(cookie)) }
 	good := newSession(asha, time.Hour)
 	if who(good) != asha || who(newSession(ravi, time.Hour)) != ravi {
 		t.Error("a fresh session should identify its user")
 	}
-	if who("") != nil || who("garbage") != nil || who(good+"0") != nil || who("9999999999.41.deadbeef") != nil {
-		t.Error("a missing, malformed or forged cookie must not be valid")
+	if who("") != nil || who("garbage") != nil || who(good+"0") != nil {
+		t.Error("a missing or made-up cookie must not be valid")
 	}
-	parts := strings.Split(good, ".")
-	// Asha's signature under Ravi's name, and an expiry moved later, must both fail
-	if who(parts[0]+"."+hex.EncodeToString([]byte("Ravi"))+"."+parts[2]) != nil {
-		t.Error("a session must not be usable under another name")
+	if who(newSession(asha, -time.Minute)) != nil {
+		t.Error("an expired session must not be valid")
 	}
-	later := strconv.FormatInt(time.Now().Add(48*time.Hour).Unix(), 10)
-	if who(later+"."+parts[1]+"."+parts[2]) != nil {
-		t.Error("a session with a changed expiry must not be valid")
+	// sessions outlive a restart, and the file gives nobody a way in
+	sessions = map[string]session{}
+	loadSessions()
+	if who(good) != asha {
+		t.Error("a session should survive a restart")
 	}
-	past := strconv.FormatInt(time.Now().Add(-time.Minute).Unix(), 10) + "." + parts[1]
-	if who(past+"."+asha.sign(past)) != nil {
-		t.Error("an expired session must not be valid, even correctly signed")
+	if data, _ := os.ReadFile(sessionPath); bytes.Contains(data, []byte(good)) || bytes.Contains(data, []byte("first-password")) {
+		t.Errorf("the session file holds a token or a password: %s", data)
+	}
+	// signing out ends that session and no other
+	other := newSession(asha, time.Hour)
+	handleLogout(httptest.NewRecorder(), request(other))
+	if who(other) != nil || who(good) != asha {
+		t.Error("signing out should end exactly that session")
 	}
 	// changing a password ends that user's sessions only
 	theirs := newSession(ravi, time.Hour)
@@ -320,10 +477,35 @@ func TestSessions(t *testing.T) {
 	if who(good) != nil || who(theirs) != ravi {
 		t.Error("a password change should end that user's sessions and nobody else's")
 	}
+	for i := 0; i < maxUserSessions+5; i++ {
+		newSession(asha, time.Hour)
+	}
+	n := 0
+	for _, s := range sessions {
+		if s.User == "Asha" {
+			n++
+		}
+	}
+	if n != maxUserSessions || who(theirs) != ravi {
+		t.Errorf("Asha has %d sessions, want at most %d", n, maxUserSessions)
+	}
+}
+
+// Another site's page can neither sign someone in as its own user nor out.
+func TestOtherSitesCannotSignInOrOut(t *testing.T) {
+	for name, h := range map[string]http.HandlerFunc{"login": handleLogin, "logout": handleLogout} {
+		r := httptest.NewRequest("POST", "/api/"+name, strings.NewReader("password=x"))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.Header.Set("Sec-Fetch-Site", "cross-site")
+		w := httptest.NewRecorder()
+		if h(w, r); w.Code != http.StatusForbidden || w.Header().Get("Set-Cookie") != "" {
+			t.Errorf("%s from another site: HTTP %d, cookie %q", name, w.Code, w.Header().Get("Set-Cookie"))
+		}
+	}
 }
 
 func TestAccounts(t *testing.T) {
-	list := loadAccounts(" Asha:first:pass , Ravi:second ,broken,:nopass,Empty: ", "ignored")
+	list := loadAccounts(" Asha:first:pass , Ravi:second ,", "ignored")
 	want := []account{{"Asha", "first:pass"}, {"Ravi", "second"}}
 	if !reflect.DeepEqual(list, want) {
 		t.Errorf("got %+v, want %+v", list, want)
@@ -346,6 +528,13 @@ func TestAccounts(t *testing.T) {
 	}
 	if err := checkAccounts(want); err != nil {
 		t.Errorf("a good list failed: %v", err)
+	}
+
+	// a comma in a password must not quietly leave a shorter one
+	for _, broken := range []string{"Asha:ab,long-tail", "Asha:a,:nopass", "Asha:a,Empty:", "just-a-password"} {
+		if err := checkAccounts(loadAccounts(broken, "")); err == nil || strings.Contains(err.Error(), "long-tail") {
+			t.Errorf("%q should be refused without repeating it: %v", broken, err)
+		}
 	}
 
 	old := accounts
@@ -424,7 +613,7 @@ func TestPasswordLength(t *testing.T) {
 	old := accounts
 	defer func() { accounts = old }()
 	accounts = []account{{"Asha", "first-password"}}
-	defer noteSuccess("192.0.2.1") // httptest's client address
+	resetThrottle(t)
 
 	if err := checkAccounts([]account{{"Asha", strings.Repeat("x", maxPassword+1)}}); err == nil {
 		t.Error("a configured password longer than the limit should stop the server from starting")

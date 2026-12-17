@@ -3,10 +3,10 @@
 // Build: go build -ldflags="-s -w" -o webprint .
 //
 // Needs on PATH: lp, lpstat, lpoptions (cups-client) and soffice (LibreOffice).
-// For the page preview: pdfinfo and pdftoppm (poppler-utils).
+// To count pages (needed for MAX_SHEETS) and draw the preview: pdfinfo and
+// pdftoppm (poppler-utils).
 // To cancel jobs: cancel (cups-client). The queue is read from CUPS directly;
-// if that fails, lpstat and lpq (cups-bsd) are used instead. Only lp, lpstat,
-// lpoptions and soffice are needed for plain printing.
+// if that fails, lpstat and lpq (cups-bsd) are used instead.
 //
 // Environment:
 //   - PRINT_USERS: who may print, as "Name:password,Name:password". Every
@@ -17,8 +17,9 @@
 //   - AUDIT_LOG: file to append the audit log to; it always goes to stderr too
 //   - HISTORY_FILE: where each user's print history is kept; without it the
 //     history lives in memory and is lost on restart
-//   - TRUSTED_PROXIES: networks whose CF-Connecting-IP / X-Forwarded-For header
-//     is believed (default "127.0.0.0/8,::1/128,172.16.0.0/12")
+//   - SESSION_FILE: where sign-ins are kept; without it a restart signs everyone out
+//   - TRUSTED_PROXIES: networks whose X-Forwarded-For header is believed
+//     (default "127.0.0.0/8,::1/128")
 //
 // Health: GET /health answers 200 when CUPS answers too and 503 when it does
 // not, and the log says when the connection to CUPS is lost and when it is
@@ -75,12 +76,24 @@ var (
 	maxFails   = 5
 	failWindow = 10 * time.Minute
 	lockFor    = 10 * time.Minute
+	// And this many from everyone together within failWindow turns away all
+	// clients that have not signed in before, so spreading guesses over many
+	// addresses gains nothing.
+	maxFailsAll = 100
 	// What CUPS says a printer can do is asked for at most this often.
 	capsTTL = 10 * time.Minute
 	// A file uploaded for preview is kept this long after it was last used, so
-	// printing it needs no second upload. At most maxKeptUploads are kept.
+	// printing it needs no second upload. One user may have at most
+	// maxUserUploads files on disk, counting those being printed.
 	uploadTTL      = 20 * time.Minute
-	maxKeptUploads = 8
+	maxUserUploads = 8
+	// How long sending a request may take: the first for anyone, the second
+	// once we know who is uploading.
+	readTimeout   = 2 * time.Minute
+	uploadTimeout = 15 * time.Minute
+	// The printer list is asked for without signing in, and costs several
+	// processes per printer, so one answer serves everyone for this long.
+	statusFresh = 5 * time.Second
 	// Where Linux lists attached USB devices (also visible inside Docker).
 	usbSysfs = "/sys/bus/usb/devices"
 
@@ -148,6 +161,12 @@ type output struct {
 
 var errTimeout = errors.New("command timed out")
 
+// childEnv is the environment for the commands we run. Some of them read
+// files people upload, so they must not be handed the passwords.
+func childEnv(env []string) []string {
+	return slices.DeleteFunc(slices.Clone(env), func(kv string) bool { return strings.HasPrefix(kv, "PRINT_") })
+}
+
 // run executes a command with a timeout. A non-zero exit is not an error
 // (check output.code); err is set only for a timeout or a failure to start.
 func run(timeout time.Duration, name string, args ...string) (output, error) {
@@ -156,6 +175,7 @@ func run(timeout time.Duration, name string, args ...string) (output, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	var so, se strings.Builder
 	cmd.Stdout, cmd.Stderr = &so, &se
+	cmd.Env = childEnv(os.Environ())
 	// Own process group, killed as a whole on timeout: soffice is a launcher,
 	// and killing only the launcher would leave its worker (soffice.bin) running.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -534,7 +554,24 @@ func handleIndex(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, page)
 }
 
+var statusSeen struct {
+	sync.Mutex // held while asking, so requests arriving together share one answer
+	at         time.Time
+	body       map[string]any
+}
+
 func handleStatus(w http.ResponseWriter, _ *http.Request) {
+	statusSeen.Lock()
+	if statusSeen.body == nil || time.Since(statusSeen.at) > statusFresh {
+		statusSeen.body = printerStatus()
+		statusSeen.at = time.Now()
+	}
+	body := statusSeen.body // never changed once made
+	statusSeen.Unlock()
+	writeJSON(w, http.StatusOK, body)
+}
+
+func printerStatus() map[string]any {
 	type entry struct {
 		printerInfo
 		Caps printerCaps `json:"caps"`
@@ -549,7 +586,7 @@ func handleStatus(w http.ResponseWriter, _ *http.Request) {
 	}
 	wg.Wait()
 	_, cupsErr := cupsHealth()
-	writeJSON(w, http.StatusOK, map[string]any{"printers": infos, "max_sheets": maxSheets, "cups": cupsErr == nil})
+	return map[string]any{"printers": infos, "max_sheets": maxSheets, "cups": cupsErr == nil}
 }
 
 // ---------------------------------------------------------------- health ----
@@ -653,10 +690,14 @@ var accounts = loadAccounts(os.Getenv("PRINT_USERS"), os.Getenv("PRINT_PASSWORD"
 func loadAccounts(users, single string) []account {
 	var list []account
 	for _, entry := range strings.Split(users, ",") {
-		name, pw, ok := strings.Cut(strings.TrimSpace(entry), ":")
-		if name = strings.TrimSpace(name); ok && name != "" && pw != "" {
-			list = append(list, account{name, pw})
+		if entry = strings.TrimSpace(entry); entry == "" {
+			continue
 		}
+		name, pw, _ := strings.Cut(entry, ":")
+		if name = strings.TrimSpace(name); name == "" || pw == "" {
+			name, pw = "", "" // unusable: checkAccounts refuses it
+		}
+		list = append(list, account{name, pw})
 	}
 	if len(list) == 0 && single != "" {
 		list = []account{{"", single}}
@@ -667,7 +708,13 @@ func loadAccounts(users, single string) []account {
 // checkAccounts reports a list of users that cannot work.
 func checkAccounts(list []account) error {
 	names, passwords := map[string]bool{}, map[string]bool{}
-	for _, a := range list {
+	for i, a := range list {
+		// Most likely a comma inside a password, which would otherwise leave that
+		// user with a shorter password than intended. The entry itself is not
+		// shown: it may be the rest of a password.
+		if a.password == "" {
+			return fmt.Errorf("PRINT_USERS: entry %d is not Name:password (a password can't contain a comma)", i+1)
+		}
 		if a.name != "" && (!safeRe.MatchString(a.name) || len(a.name) > 24) {
 			return fmt.Errorf("PRINT_USERS: the name %q must be 1-24 letters, digits, dots, dashes or underscores", a.name)
 		}
@@ -755,6 +802,15 @@ func loadRecords() {
 	}
 }
 
+// replaceFile writes a file only this user can read, whole or not at all.
+func replaceFile(path string, data []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
 // saveRecords writes the history file; call it with recordsMu held.
 func saveRecords() {
 	if historyPath == "" {
@@ -762,10 +818,7 @@ func saveRecords() {
 	}
 	data, err := json.Marshal(records)
 	if err == nil {
-		tmp := historyPath + ".tmp"
-		if err = os.WriteFile(tmp, data, 0o600); err == nil {
-			err = os.Rename(tmp, historyPath)
-		}
+		err = replaceFile(historyPath, data)
 	}
 	if err != nil {
 		log.Printf("history: %v", err)
@@ -886,9 +939,12 @@ type failRecord struct {
 }
 
 var (
-	fails          = map[string]*failRecord{}
-	failsMu        sync.Mutex
-	trustedProxies = parseNets(envOr("TRUSTED_PROXIES", "127.0.0.0/8,::1/128,172.16.0.0/12"))
+	fails    = map[string]*failRecord{}
+	failsAll failRecord               // everyone's wrong passwords together
+	known    = map[string]time.Time{} // clients that signed in, and when: failsAll does not stop them
+	failsMu  sync.Mutex
+
+	trustedProxies = parseNets(envOr("TRUSTED_PROXIES", "127.0.0.0/8,::1/128"))
 )
 
 func envOr(key, def string) string {
@@ -908,38 +964,69 @@ func parseNets(list string) []*net.IPNet {
 	return nets
 }
 
-// clientIP is who a request is from. Behind Cloudflare every request arrives
-// from the tunnel, so the visitor's address is taken from CF-Connecting-IP (or
-// X-Forwarded-For), but only when the direct peer is a trusted proxy: anyone
-// else could put whatever they like in those headers.
+func trustedProxy(ip net.IP) bool {
+	return slices.ContainsFunc(trustedProxies, func(n *net.IPNet) bool { return n.Contains(ip) })
+}
+
+// clientIP is who a request is from. Behind a proxy or tunnel every request
+// arrives from the proxy, which adds the address it saw to the end of
+// X-Forwarded-For. Whatever stands before that came from the visitor and can
+// say anything, so the list is read from the right, past our own proxies only.
 func clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	peer := net.ParseIP(host)
-	for _, n := range trustedProxies {
-		if peer != nil && n.Contains(peer) {
-			forwarded, _, _ := strings.Cut(r.Header.Get("X-Forwarded-For"), ",")
-			for _, h := range []string{r.Header.Get("CF-Connecting-IP"), forwarded} {
-				if ip := net.ParseIP(strings.TrimSpace(h)); ip != nil {
-					return ip.String()
-				}
-			}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return host
+	}
+	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	for i := len(hops) - 1; i >= 0 && trustedProxy(ip); i-- {
+		hop := net.ParseIP(strings.TrimSpace(hops[i]))
+		if hop == nil {
 			break
 		}
+		ip = hop
 	}
-	return host
+	return ip.String()
+}
+
+// throttleKey is what wrong passwords are counted by: the address or, for
+// IPv6, its /64, since one visitor usually has a whole /64 to pick from.
+func throttleKey(ip string) string {
+	if p := net.ParseIP(ip); p != nil && p.To4() == nil {
+		return p.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	}
+	return ip
 }
 
 // lockedFor says how much longer a client is locked out (0 = not locked).
 func lockedFor(ip string, now time.Time) time.Duration {
 	failsMu.Lock()
 	defer failsMu.Unlock()
-	if f := fails[ip]; f != nil && now.Before(f.lockedUntil) {
-		return f.lockedUntil.Sub(now)
+	key := throttleKey(ip)
+	var wait time.Duration
+	if f := fails[key]; f != nil {
+		wait = f.lockedUntil.Sub(now)
 	}
-	return 0
+	if _, ok := known[key]; !ok {
+		wait = max(wait, failsAll.lockedUntil.Sub(now))
+	}
+	return max(wait, 0)
+}
+
+// note counts one more failure and reports whether it reached the limit.
+func (f *failRecord) note(limit int, now time.Time) bool {
+	if now.Sub(f.since) > failWindow {
+		f.count, f.since = 0, now
+	}
+	f.count++
+	if f.count < limit {
+		return false
+	}
+	f.count, f.since, f.lockedUntil = 0, now, now.Add(lockFor)
+	return true
 }
 
 // noteFailure counts a wrong password and reports whether it locked the client out.
@@ -953,47 +1040,137 @@ func noteFailure(ip string, now time.Time) bool {
 			}
 		}
 	}
-	f := fails[ip]
-	if f == nil || now.Sub(f.since) > failWindow {
-		f = &failRecord{since: now}
-		fails[ip] = f
+	if failsAll.note(maxFailsAll, now) {
+		log.Printf("%d wrong passwords within %s: clients that have not signed in before are turned away for %s", maxFailsAll, failWindow, lockFor)
 	}
-	f.count++
-	if f.count >= maxFails {
-		f.count, f.since, f.lockedUntil = 0, now, now.Add(lockFor)
-		return true
+	key := throttleKey(ip)
+	if fails[key] == nil {
+		fails[key] = &failRecord{since: now}
 	}
-	return false
+	return fails[key].note(maxFails, now)
 }
 
-func noteSuccess(ip string) {
+// noteSuccess remembers a client that gave a right password. It does not
+// forget the wrong ones: if it did, a user could guess at other people's
+// passwords for ever by giving their own in between.
+func noteSuccess(ip string, now time.Time) {
 	failsMu.Lock()
-	delete(fails, ip)
-	failsMu.Unlock()
+	defer failsMu.Unlock()
+	if len(known) >= 10000 {
+		for k, at := range known {
+			if now.Sub(at) > 24*time.Hour {
+				delete(known, k)
+			}
+		}
+	}
+	known[throttleKey(ip)] = now
 }
 
 // --------------------------------------------------------------- sessions ---
-// Signing in on the page sets a cookie holding an expiry time, the user's
-// name and a signature of both. Nothing is stored on the server, so a restart
-// signs nobody out; changing a user's password ends that user's sessions.
+// Signing in on the page sets a cookie holding a random token. What it stands
+// for is kept here, under the token's hash, so signing out really ends it.
+// Changing a user's password ends that user's sessions.
 const (
 	sessionCookie = "webprint_session"
 	sessionShort  = 12 * time.Hour
 	sessionLong   = 30 * 24 * time.Hour // "keep me signed in"
+	// A user's oldest session ends when they start more than this many.
+	maxUserSessions = 50
 )
 
-// sign signs a session payload with a key made from this account's password.
-func (a *account) sign(payload string) string {
-	key := sha256.Sum256([]byte("webprint session key\x00" + a.password))
-	mac := hmac.New(sha256.New, key[:])
-	mac.Write([]byte(payload))
+type session struct {
+	User  string `json:"user"`
+	Check string `json:"check"` // the password, keyed with the token: neither this file nor the cookie alone helps to guess it
+	Until int64  `json:"until"` // Unix time
+}
+
+var (
+	sessions    = map[string]session{} // by tokenHash
+	sessionsMu  sync.Mutex
+	sessionPath = os.Getenv("SESSION_FILE")
+)
+
+func tokenHash(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+func (a *account) check(token string) string {
+	mac := hmac.New(sha256.New, []byte(token))
+	mac.Write([]byte(a.password))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// A session is "expiry.name.signature" (name in hex).
+func loadSessions() {
+	if sessionPath == "" {
+		return
+	}
+	data, err := os.ReadFile(sessionPath)
+	if err == nil {
+		sessionsMu.Lock()
+		defer sessionsMu.Unlock()
+		err = json.Unmarshal(data, &sessions)
+		if sessions == nil {
+			sessions = map[string]session{}
+		}
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("sessions: %v; everyone has to sign in again", err)
+	}
+}
+
+// saveSessions writes the session file; call it with sessionsMu held.
+func saveSessions() {
+	if sessionPath == "" {
+		return
+	}
+	data, err := json.Marshal(sessions)
+	if err == nil {
+		err = replaceFile(sessionPath, data)
+	}
+	if err != nil {
+		log.Printf("sessions: %v", err)
+	}
+}
+
+// newSession starts a session and returns its token.
 func newSession(a *account, ttl time.Duration) string {
-	payload := strconv.FormatInt(time.Now().Add(ttl).Unix(), 10) + "." + hex.EncodeToString([]byte(a.name))
-	return payload + "." + a.sign(payload)
+	id := make([]byte, 32)
+	rand.Read(id)
+	token, now := hex.EncodeToString(id), time.Now()
+
+	sessionsMu.Lock()
+	defer sessionsMu.Unlock()
+	mine, oldest := 0, ""
+	for key, s := range sessions {
+		if now.Unix() > s.Until {
+			delete(sessions, key)
+		} else if s.User == a.name {
+			if mine++; oldest == "" || s.Until < sessions[oldest].Until {
+				oldest = key
+			}
+		}
+	}
+	if mine >= maxUserSessions {
+		delete(sessions, oldest)
+	}
+	sessions[tokenHash(token)] = session{User: a.name, Check: a.check(token), Until: now.Add(ttl).Unix()}
+	saveSessions()
+	return token
+}
+
+// endSession forgets the session a request carries, if any.
+func endSession(r *http.Request) {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return
+	}
+	sessionsMu.Lock()
+	defer sessionsMu.Unlock()
+	if key := tokenHash(c.Value); sessions[key].Until != 0 {
+		delete(sessions, key)
+		saveSessions()
+	}
 }
 
 // sessionAccount returns whose valid session a request carries, or nil.
@@ -1002,19 +1179,15 @@ func sessionAccount(r *http.Request) *account {
 	if err != nil {
 		return nil
 	}
-	parts := strings.Split(c.Value, ".")
-	if len(parts) != 3 {
-		return nil
-	}
-	until, err1 := strconv.ParseInt(parts[0], 10, 64)
-	name, err2 := hex.DecodeString(parts[1])
-	if err1 != nil || err2 != nil || time.Now().Unix() > until {
+	sessionsMu.Lock()
+	s, ok := sessions[tokenHash(c.Value)]
+	sessionsMu.Unlock()
+	if !ok || time.Now().Unix() > s.Until {
 		return nil
 	}
 	for i := range accounts {
 		a := &accounts[i]
-		if a.name == string(name) &&
-			subtle.ConstantTimeCompare([]byte(parts[2]), []byte(a.sign(parts[0]+"."+parts[1]))) == 1 {
+		if a.name == s.User && subtle.ConstantTimeCompare([]byte(s.Check), []byte(a.check(c.Value))) == 1 {
 			return a
 		}
 	}
@@ -1036,12 +1209,21 @@ func sameSite(r *http.Request) bool {
 	return err == nil && (u.Host == r.Host || u.Host == r.Header.Get("X-Forwarded-Host"))
 }
 
+// refuseOtherSite answers a request that another site's page sent, and reports
+// whether it did.
+func refuseOtherSite(w http.ResponseWriter, r *http.Request) bool {
+	if sameSite(r) {
+		return false
+	}
+	fail(w, http.StatusForbidden, "Request from another site refused")
+	return true
+}
+
 // authorize says who a request is from: the owner of its session cookie, or
 // of the password it carries. When it returns nil it has already answered.
 func authorize(w http.ResponseWriter, r *http.Request, got string) *account {
 	if a := sessionAccount(r); a != nil {
-		if r.Method == http.MethodPost && !sameSite(r) {
-			fail(w, http.StatusForbidden, "Request from another site refused")
+		if r.Method == http.MethodPost && refuseOtherSite(w, r) {
 			return nil
 		}
 		return a
@@ -1076,7 +1258,7 @@ func checkPassword(w http.ResponseWriter, r *http.Request, got string) *account 
 		return nil
 	}
 	if a := findAccount(got); a != nil {
-		noteSuccess(ip)
+		noteSuccess(ip, now)
 		return a
 	}
 	if noteFailure(ip, now) {
@@ -1094,6 +1276,9 @@ const tooLongPassword = "That is too long to be a password."
 // POST /api/login (password, remember): starts a session for whoever the
 // password belongs to.
 func handleLogin(w http.ResponseWriter, r *http.Request) {
+	if refuseOtherSite(w, r) { // else a page could sign someone in as its own user, and see what they print
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<16)
 	err := r.ParseForm()
 	if err == nil && strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
@@ -1107,19 +1292,26 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 	if a == nil {
 		return
 	}
-	c := &http.Cookie{Name: sessionCookie, Value: newSession(a, sessionShort), Path: "/", HttpOnly: true,
+	c := &http.Cookie{Name: sessionCookie, Path: "/", HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
 		Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"}
+	ttl := sessionShort
 	if r.PostFormValue("remember") == "on" {
-		c.Value, c.MaxAge = newSession(a, sessionLong), int(sessionLong/time.Second)
+		ttl = sessionLong
+		c.MaxAge = int(ttl / time.Second)
 	}
+	c.Value = newSession(a, ttl)
 	http.SetCookie(w, c)
 	audit(clientIP(r), "sign_in", "user", a.name)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": a.name})
 }
 
-// POST /api/logout: forgets the session on this device.
-func handleLogout(w http.ResponseWriter, _ *http.Request) {
+// POST /api/logout: ends this device's session.
+func handleLogout(w http.ResponseWriter, r *http.Request) {
+	if refuseOtherSite(w, r) {
+		return
+	}
+	endSession(r)
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Path: "/", MaxAge: -1, HttpOnly: true,
 		SameSite: http.SameSiteStrictMode})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1181,6 +1373,7 @@ func uploadError(w http.ResponseWriter, err error) {
 // printing afterwards needs no second upload and no second conversion.
 type upload struct {
 	token, dir, src, ext, filename string
+	owner                          string // the label of the user whose file it is
 
 	start sync.Once
 	ready chan struct{} // closed when prepare has finished; the next four fields are then final
@@ -1198,6 +1391,7 @@ type upload struct {
 var (
 	workDir     string // where uploads live; emptied at start, so nothing survives a crash
 	uploads     = map[string]*upload{}
+	onDisk      = map[string]int{} // how many uploads each user has on disk, kept or being printed
 	uploadsMu   sync.Mutex
 	convertSlot = make(chan struct{}, 1) // LibreOffice runs one at a time
 )
@@ -1269,32 +1463,50 @@ func (u *upload) describe() map[string]any {
 	return out
 }
 
-// keepUpload files an upload under a new token and drops the oldest idle one
-// if too many are being kept.
-func keepUpload(u *upload) {
-	id := make([]byte, 16)
-	rand.Read(id)
-	u.token = hex.EncodeToString(id)
-
+// claimUpload makes room for one more file of this user's, dropping their
+// oldest idle one if they are at the limit. It reports false when every one of
+// them is still in use.
+func claimUpload(owner string) bool {
 	uploadsMu.Lock()
-	uploads[u.token] = u
-	var oldest *upload
-	if len(uploads) > maxKeptUploads {
+	defer uploadsMu.Unlock()
+	if onDisk[owner] >= maxUserUploads {
+		var oldest *upload
 		for _, o := range uploads {
 			o.mu.Lock()
-			if o != u && o.busy == 0 && (oldest == nil || o.lastUsed.Before(oldest.lastUsed)) {
+			if o.owner == owner && o.busy == 0 && (oldest == nil || o.lastUsed.Before(oldest.lastUsed)) {
 				oldest = o
 			}
 			o.mu.Unlock()
 		}
-	}
-	if oldest != nil {
+		if oldest == nil {
+			return false
+		}
 		delete(uploads, oldest.token)
+		dropUpload(oldest.owner, oldest.dir)
 	}
+	onDisk[owner]++
+	return true
+}
+
+// dropUpload deletes a claimed upload's files and gives its place back. Call
+// it with uploadsMu held.
+func dropUpload(owner, dir string) {
+	if dir != "" {
+		os.RemoveAll(dir)
+	}
+	if onDisk[owner]--; onDisk[owner] <= 0 {
+		delete(onDisk, owner)
+	}
+}
+
+// keepUpload files an upload under a new token.
+func keepUpload(u *upload) {
+	id := make([]byte, 16)
+	rand.Read(id)
+	u.token = hex.EncodeToString(id)
+	uploadsMu.Lock()
+	uploads[u.token] = u
 	uploadsMu.Unlock()
-	if oldest != nil {
-		os.RemoveAll(oldest.dir)
-	}
 }
 
 // findUpload returns a kept upload and marks it used; with hold it also pins
@@ -1316,30 +1528,31 @@ func findUpload(token string, hold bool) *upload {
 // sweepUploads removes kept uploads that have not been used for uploadTTL
 // (or all idle ones, at shutdown).
 func sweepUploads(all bool) {
-	var gone []*upload
 	uploadsMu.Lock()
+	defer uploadsMu.Unlock()
 	for token, u := range uploads {
 		u.mu.Lock()
-		if u.busy == 0 && (all || time.Since(u.lastUsed) > uploadTTL) {
-			gone = append(gone, u)
-			delete(uploads, token)
-		}
+		idle := u.busy == 0 && (all || time.Since(u.lastUsed) > uploadTTL)
 		u.mu.Unlock()
-	}
-	uploadsMu.Unlock()
-	for _, u := range gone {
-		os.RemoveAll(u.dir)
+		if idle {
+			delete(uploads, token)
+			dropUpload(u.owner, u.dir)
+		}
 	}
 }
 
+// maxFields is far more form fields than the page or the helper sends.
+const maxFields = 64
+
 // receive reads a form post: small fields into a map and the file, if there
-// is one, to disk as a new upload (checked for type and signature). The
-// password is always checked. On failure it answers the request itself.
+// is one, to disk as a new upload (checked for type and signature). Who is
+// asking is settled before any of the file is stored, so a password sent in
+// the form has to come before the file. On failure it answers the request itself.
 func receive(w http.ResponseWriter, r *http.Request) (form map[string]string, u *upload, who *account, ok bool) {
-	r.Body = http.MaxBytesReader(w, r.Body, int64(maxMB)<<20)
 	form = map[string]string{}
 	if !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
 		// a plain urlencoded POST: there can be no file
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<16)
 		r.ParseForm()
 		for k, v := range r.PostForm {
 			form[k] = v[0]
@@ -1349,28 +1562,42 @@ func receive(w http.ResponseWriter, r *http.Request) (form map[string]string, u 
 		}
 		return form, nil, who, true
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, int64(maxMB)<<20)
 	mr, err := r.MultipartReader()
 	if err != nil {
 		fail(w, http.StatusBadRequest, "Bad upload")
 		return nil, nil, nil, false
 	}
 
-	dir, err := os.MkdirTemp(workDir, "print-")
-	if err != nil {
-		fail(w, http.StatusInternalServerError, "Server error", err.Error())
-		return nil, nil, nil, false
-	}
-	keep := false
+	dir, claimed := "", "" // claimed: whose place to give back if this fails
 	defer func() {
-		if !keep {
-			os.RemoveAll(dir)
+		if claimed != "" {
+			uploadsMu.Lock()
+			dropUpload(claimed, dir)
+			uploadsMu.Unlock()
 		}
 	}()
+	// signIn settles who is asking and claims a place for their file
+	signIn := func() bool {
+		a := authorize(w, r, form["password"])
+		if a == nil {
+			// Let the sender finish: most clients read the answer only then.
+			io.Copy(io.Discard, r.Body)
+			return false
+		}
+		if !claimUpload(a.label()) {
+			fail(w, http.StatusTooManyRequests, "Too many of your files are still being worked on. Try again in a moment.")
+			io.Copy(io.Discard, r.Body)
+			return false
+		}
+		who, claimed = a, a.label()
+		return true
+	}
 
 	// Stream the form: small fields into a map, the file straight to disk.
-	filename, haveFile := "", false
-	raw := filepath.Join(dir, "upload.bin")
-	for {
+	conn := http.NewResponseController(w)
+	filename, haveFile, raw := "", false, ""
+	for count := 0; ; count++ {
 		part, err := mr.NextPart()
 		if err == io.EOF {
 			break
@@ -1379,22 +1606,29 @@ func receive(w http.ResponseWriter, r *http.Request) (form map[string]string, u 
 			uploadError(w, err)
 			return nil, nil, nil, false
 		}
+		if count >= maxFields {
+			fail(w, http.StatusBadRequest, "Bad upload")
+			return nil, nil, nil, false
+		}
 		name := part.FormName()
 		if name == "file" && part.FileName() != "" && !haveFile {
-			// The page sends the password first; if it is already known to be
-			// wrong, read the upload off the wire but never write it to disk.
-			if pw, seen := form["password"]; seen && !passwordOK(pw) {
-				_, err = io.Copy(io.Discard, part)
-			} else {
-				f, cerr := os.Create(raw)
-				if cerr != nil {
-					fail(w, http.StatusInternalServerError, "Server error", cerr.Error())
-					return nil, nil, nil, false
-				}
-				_, err = io.Copy(f, part)
-				if cerr = f.Close(); err == nil {
-					err = cerr
-				}
+			if !signIn() {
+				return nil, nil, nil, false
+			}
+			conn.SetReadDeadline(time.Now().Add(uploadTimeout))
+			if dir, err = os.MkdirTemp(workDir, "print-"); err != nil {
+				fail(w, http.StatusInternalServerError, "Server error", err.Error())
+				return nil, nil, nil, false
+			}
+			raw = filepath.Join(dir, "upload.bin")
+			f, err := os.Create(raw)
+			if err != nil {
+				fail(w, http.StatusInternalServerError, "Server error", err.Error())
+				return nil, nil, nil, false
+			}
+			_, err = io.Copy(f, part)
+			if cerr := f.Close(); err == nil {
+				err = cerr
 			}
 			if err != nil {
 				uploadError(w, err)
@@ -1412,12 +1646,11 @@ func receive(w http.ResponseWriter, r *http.Request) (form map[string]string, u 
 			form[name] = string(b)
 		}
 	}
+	conn.SetReadDeadline(time.Time{}) // all read; the answer may take its time
 
-	if who = authorize(w, r, form["password"]); who == nil {
-		return nil, nil, nil, false
-	}
 	if !haveFile {
-		return form, nil, who, true
+		who = authorize(w, r, form["password"])
+		return form, nil, who, who != nil
 	}
 	ext := strings.ToLower(filepath.Ext(filename))
 	sigs, known := magic[ext]
@@ -1440,8 +1673,8 @@ func receive(w http.ResponseWriter, r *http.Request) (form map[string]string, u 
 		fail(w, http.StatusBadRequest, "File content doesn't match its extension")
 		return nil, nil, nil, false
 	}
-	keep = true
-	return form, &upload{dir: dir, src: src, ext: ext, filename: filename,
+	claimed = ""
+	return form, &upload{dir: dir, src: src, ext: ext, filename: filename, owner: who.label(),
 		ready: make(chan struct{}), lastUsed: time.Now()}, who, true
 }
 
@@ -1855,7 +2088,9 @@ func handlePrint(w http.ResponseWriter, r *http.Request) {
 	release := func() {
 		u.hold(-1)
 		if oneShot {
-			os.RemoveAll(u.dir)
+			uploadsMu.Lock()
+			dropUpload(u.owner, u.dir)
+			uploadsMu.Unlock()
 		}
 	}
 	handedOff := false // once true, the background job releases the upload
@@ -2142,6 +2377,28 @@ func countSelected(pages string, total int) int {
 	return n
 }
 
+// clampPages cuts a normalised page list ("" = all) down to a document of
+// total pages, always naming them, so CUPS prints no page that was not counted.
+// A PDF can claim fewer pages than CUPS's filters find in it.
+func clampPages(pages string, total int) string {
+	if pages == "" {
+		pages = "1-" + strconv.Itoa(total)
+	}
+	var keep []string
+	for _, part := range strings.Split(pages, ",") {
+		lo, hi, isRange := strings.Cut(part, "-")
+		if !isRange {
+			hi = lo
+		}
+		from, _ := strconv.Atoi(lo)
+		to, _ := strconv.Atoi(hi)
+		if to = min(to, total); from >= 1 && to >= from {
+			keep = append(keep, strconv.Itoa(from)+"-"+strconv.Itoa(to))
+		}
+	}
+	return strings.Join(keep, ",")
+}
+
 // runPrint makes sure the upload is prepared (converted if needed) and hands
 // it to CUPS. It returns the HTTP status and JSON body of the final answer.
 func runPrint(j *job, u *upload, p printRequest) (int, map[string]any) {
@@ -2171,7 +2428,10 @@ func runPrint(j *job, u *upload, p printRequest) (int, map[string]any) {
 	target := u.printable
 
 	// The page-count guard: refuse a job that would use too much paper.
-	selected, sheets := 0, 0
+	selected, sheets, ranges := 0, 0, p.pages
+	if u.pages == 0 && maxSheets > 0 {
+		return answer(http.StatusBadRequest, "Could not count the pages of that file, so it was not printed. Try saving it as a new PDF.")
+	}
 	if u.pages > 0 {
 		if selected = countSelected(p.pages, u.pages); selected == 0 {
 			return answer(http.StatusBadRequest, fmt.Sprintf("Those pages don't exist. The document has %d %s.",
@@ -2185,6 +2445,9 @@ func runPrint(j *job, u *upload, p printRequest) (int, map[string]any) {
 		if maxSheets > 0 && sheets > maxSheets {
 			return answer(http.StatusBadRequest,
 				fmt.Sprintf("That is %d sheets of paper. The limit for one job is %d.", sheets, maxSheets))
+		}
+		if u.isPDF() {
+			ranges = clampPages(p.pages, u.pages)
 		}
 	}
 
@@ -2213,8 +2476,8 @@ func runPrint(j *job, u *upload, p printRequest) (int, map[string]any) {
 		}
 		cmd = append(cmd, "-o", key+"="+val)
 	}
-	if p.pages != "" {
-		cmd = append(cmd, "-o", "page-ranges="+p.pages)
+	if ranges != "" {
+		cmd = append(cmd, "-o", "page-ranges="+ranges)
 	}
 	if p.orient != "" {
 		cmd = append(cmd, "-o", "orientation-requested="+p.orient)
@@ -2283,6 +2546,7 @@ func tail(s string, n int) string {
 }
 
 func main() {
+	hideEnviron()
 	addr := os.Getenv("LISTEN_ADDR")
 	if addr == "" {
 		addr = "0.0.0.0:40523"
@@ -2311,6 +2575,7 @@ func main() {
 	}
 
 	loadRecords()
+	loadSessions()
 	// say in the log whether CUPS answers, now and whenever that changes
 	go func() {
 		for {
@@ -2344,7 +2609,7 @@ func main() {
 	mux.HandleFunc("POST /print", handlePrint)
 
 	srv := &http.Server{Addr: addr, Handler: mux,
-		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: readTimeout, IdleTimeout: 2 * time.Minute}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

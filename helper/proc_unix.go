@@ -33,3 +33,9 @@ func askSecret(in *bufio.Reader, prompt string) string {
 	}
 	return ask(in, prompt)
 }
+
+// replaceProgram puts a new program in an old one's place. A running helper
+// keeps the old file open until it is restarted.
+func replaceProgram(fresh, self string) error { return os.Rename(fresh, self) }
+
+func deleteProgram(self string) error { return os.Remove(self) }

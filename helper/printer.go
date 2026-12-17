@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -177,6 +178,10 @@ func (h *helper) refresh() {
 	h.offline, h.printers = "", list
 }
 
+// safeName is what a printer's name may be: letters, digits and a few signs
+// that mean nothing to a shell, to PowerShell or in an address.
+var safeName = regexp.MustCompile(`^[\p{L}\p{N}._+-]{1,127}$`)
+
 func fetchPrinters(server string) ([]remotePrinter, error) {
 	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Get(server + "/api/status")
@@ -194,10 +199,11 @@ func fetchPrinters(server string) ([]remotePrinter, error) {
 		return nil, fmt.Errorf("that address does not answer like a Webprint server")
 	}
 	// Leave out this helper's own local printers, which the server lists too
-	// when it runs on the same computer: a job must not loop back here.
+	// when it runs on the same computer: a job must not loop back here. And
+	// leave out names that are not plain: they go into commands.
 	list := body.Printers[:0]
 	for _, p := range body.Printers {
-		if !strings.HasPrefix(p.Name, "Webprint_") {
+		if !strings.HasPrefix(p.Name, "Webprint_") && safeName.MatchString(p.Name) {
 			list = append(list, p)
 		}
 	}
